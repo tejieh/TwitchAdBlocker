@@ -1,0 +1,25 @@
+{
+  "name": "twitch-adblock",
+  "version": "1.0.0",
+  "description": "Lightweight uBlock Origin scriptlet that blocks Twitch video ads",
+  "scripts": {
+    "test": "sh test/run-all.sh",
+    "test:vaft": "curl -sSLo test/vaft-upstream.js https://raw.githubusercontent.com/pixeltris/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js && sh test/run-all.sh test/vaft-upstream.js",
+    "postinstall": "playwright install chromium firefox"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tejieh/TwitchAdBlocker.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/tejieh/TwitchAdBlocker/issues"
+  },
+  "homepage": "https://github.com/tejieh/TwitchAdBlocker#readme",
+  "devDependencies": {
+    "playwright": "^1.66.0"
+  },
+  "private": true
+}
