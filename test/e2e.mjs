@@ -38,7 +38,7 @@ const browser = BROWSER === 'firefox'
   : await chromium.launch({ headless: !args.headed, args: ['--autoplay-policy=no-user-gesture-required', '--mute-audio'] });
 const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, userAgent: undefined });
 // Inject exactly what uBO would inject for `twitch.tv##+js(<name>)` (parsed + wrapped like uBO does).
-const SCRIPTLET_NAME = args.name ?? (SCRIPT.includes('vaft') ? 'twitch-videoad' : 'twitch-adblock');
+const SCRIPTLET_NAME = args.name ?? ((SCRIPT.includes("vaft") || SCRIPT.includes("videoswap")) ? 'twitch-videoad' : 'twitch-adblock');
 if (SCRIPT !== 'none') await context.addInitScript({ content: loadLikeUBO(SCRIPT, SCRIPTLET_NAME) });
 
 // ---- network-level ad simulation -------------------------------------------------

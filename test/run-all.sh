@@ -4,7 +4,7 @@
 cd "$(dirname "$0")/.." || exit 1
 S=${1:-twitch-adblock.js}
 R=test/results/$(basename "$S" .js); mkdir -p "$R"
-node test/ubo-load.mjs "$S" $( [ "$S" = twitch-adblock.js ] && echo twitch-adblock || echo twitch-videoad ) || exit 1
+node test/ubo-load.mjs "$S" $( [ "$(basename "$S")" = twitch-adblock.js ] && echo twitch-adblock || echo twitch-videoad ) || exit 1
 run() { name=$1; shift; node test/e2e.mjs --script="$S" "$@" > "$R/$name.log" 2>&1; }
 run midroll        --scenario=midroll &
 run backup-preroll --scenario=backup-preroll &
