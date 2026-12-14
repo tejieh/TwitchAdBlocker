@@ -24,25 +24,27 @@ twitch-adblock.js application/javascript
         const realFetch = self.fetch;
         const streams = new Map();     // channel -> stream state
         const mediaUrls = new Map();   // main media playlist url -> { stream, variant }
+        const mediaPaths = new Map();  // player may append low-latency query parameters
         const blanked = new Map();     // ad segment url -> time seen
         const log = (...a) => console.log('[twitch-adblock]', ...a);
         const randomId = () => Array.from({ length: 32 }, () => 'abcdefghijklmnopqrstuvwxyz0123456789'[Math.random() * 36 | 0]).join('');
         const isAdLine = (l) => l.startsWith('#EXTINF') && !l.includes(',live');
-        const hasAds = (t) => t.includes('stitched') || t.split('\n').some(isAdLine);
+        // Clean streams also carry twitch-trigger tags; only remove those during a break.
+        const hasAds = (t) => /stitched|CLASS="twitch-ad"/i.test(t) || t.split('\n').some(isAdLine);
         // 2 = no ads, 1 = has ads but the newest segment is live (still playable), 0 = newest segment is an ad
         const playability = (t) => {
             if (!hasAds(t)) { return 2; }
             const last = t.split('\n').filter((l) => l.startsWith('#EXTINF')).pop();
             return last && last.includes(',live') ? 1 : 0;
         };
-        function parseVariants(master) {
+        function parseVariants(master, base) {
             const lines = master.replace(/\r/g, '').split('\n');
             const out = [];
             for (let i = 0; i < lines.length - 1; i++) {
-                if (!lines[i].startsWith('#EXT-X-STREAM-INF') || !lines[i + 1].startsWith('http')) { continue; }
+                if (!lines[i].startsWith('#EXT-X-STREAM-INF') || !lines[i + 1] || lines[i + 1].startsWith('#')) { continue; }
                 const attr = (k) => (lines[i].match(new RegExp('[:,]' + k + '=("[^"]*"|[^,]*)')) || [])[1]?.replace(/"/g, '');
                 const [w, h] = (attr('RESOLUTION') || '0x0').split('x').map(Number);
-                out.push({ url: lines[i + 1].trim(), pixels: w * h, fps: Number(attr('FRAME-RATE')) || 0, codec: (attr('CODECS') || '').slice(0, 3) });
+                out.push({ url: new URL(lines[i + 1], base).href, pixels: w * h, fps: Number(attr('FRAME-RATE')) || 0, codec: (attr('CODECS') || '').slice(0, 3) });
             }
             return out;
         }
@@ -74,7 +76,7 @@ twitch-adblock.js application/javascript
             url.searchParams.delete('parent_domains');
             const master = await realFetch(url.href);
             if (master.status !== 200) { throw new Error('usher ' + master.status); }
-            const variants = parseVariants(await master.text());
+            const variants = parseVariants(await master.text(), master.url || url.href);
             if (!variants.length) { throw new Error('no variants'); }
             let expires = Infinity;
             try { expires = JSON.parse(token.value).expires * 1000 - 60000; } catch (e) {}
@@ -108,9 +110,10 @@ twitch-adblock.js application/javascript
             let partial = null;
             for (const b of order) {
                 try {
-                    const res = await realFetch(pickVariant(b.variants, target).url);
+                    const url = pickVariant(b.variants, target).url;
+                    const res = await realFetch(url);
                     if (res.status !== 200) { b.dead = true; continue; }
-                    const text = await res.text();
+                    const text = (await res.text()).replace(/^[^#\s].*$/gm, (uri) => new URL(uri, res.url || url).href);
                     const score = playability(text);
                     if (score === 2) { stream.active = b; return { text, score, playerType: b.playerType, b }; }
                     if (!partial || score > partial.score) { partial = { text, score, playerType: b.playerType, b }; }
@@ -129,13 +132,19 @@ twitch-adblock.js application/javascript
         }
         // Replace ad segments with a blank segment (keeps segment numbering intact), and drop ad
         // prefetch hints and ad metadata so Twitch's page doesn't start its ad UI / tracking.
-        function stripAds(text) {
+        function stripAds(text, base) {
             const lines = text.replace(/\r/g, '').split('\n');
             const now = Date.now();
+            let ad = false;
             for (let i = 0; i < lines.length; i++) {
-                if (isAdLine(lines[i]) && lines[i + 1] && !lines[i + 1].startsWith('#')) { blanked.set(lines[i + 1].trim(), now); }
-                if (lines[i].startsWith('#EXT-X-TWITCH-PREFETCH:')) { lines[i] = ''; }
-                if (lines[i].startsWith('#EXT-X-DATERANGE') && /stitched|twitch-ad|twitch-trigger|X-TV-TWITCH-AD/.test(lines[i])) { lines[i] = ''; }
+                const line = lines[i].trim();
+                if (line.startsWith('#EXTINF:')) { ad = isAdLine(line); }
+                if (ad && line && !line.startsWith('#')) {
+                    blanked.set(new URL(line, base).href, now);
+                    ad = false;
+                }
+                if (/^#EXT-X-(?:TWITCH-PREFETCH|PRELOAD-HINT|PART):/.test(line)) { lines[i] = ''; }
+                if (line.startsWith('#EXT-X-DATERANGE') && /stitched|twitch-ad|twitch-trigger/i.test(line)) { lines[i] = ''; }
             }
             for (const [u, t] of blanked) { if (now - t > 120000) { blanked.delete(u); } }
             return lines.join('\n');
@@ -162,9 +171,7 @@ twitch-adblock.js application/javascript
             lines[seqLine] = '#EXT-X-MEDIA-SEQUENCE:' + (seq + source.offset);
             return lines.join('\n');
         }
-        async function onMediaPlaylist(url, text) {
-            const ref = mediaUrls.get(url);
-            if (!ref) { return text; }
+        async function onMediaPlaylist(ref, url, text) {
             const stream = ref.stream;
             if (!hasAds(text)) {
                 if (stream.inAd) {
@@ -194,7 +201,7 @@ twitch-adblock.js application/javascript
             }
             stream.state = state;
             postMessage({ key: 'tab:state', state });
-            return renumber(stream, backup ? backup.b : stream.main, state === 'swapped' ? text : stripAds(text));
+            return renumber(stream, backup ? backup.b : stream.main, state === 'swapped' ? text : stripAds(text, url));
         }
         function onMasterPlaylist(url, text) {
             const channel = new URL(url).pathname.match(/([^/]+)\.m3u8$/)?.[1]?.toLowerCase();
@@ -206,11 +213,15 @@ twitch-adblock.js application/javascript
                 setTimeout(() => warmUp(stream).catch(() => {}), WARM_DELAY);
             }
             stream.usherUrl = url;
-            for (const v of parseVariants(text)) { mediaUrls.set(v.url, { stream, variant: v }); }
+            for (const variant of parseVariants(text, url)) {
+                const ref = { stream, variant };
+                mediaUrls.set(variant.url, ref);
+                mediaPaths.set(variant.url.split('?')[0], ref);
+            }
         }
         log('worker hooked');
         self.fetch = async function (input, init) {
-            const url = typeof input === 'string' ? input : (input instanceof URL ? input.href : null);
+            const url = typeof input === 'string' ? input.trim() : input instanceof URL ? input.href : input?.url;
             if (url) {
                 if (blanked.has(url)) { return realFetch(BLANK_MP4); }
                 if (url.includes('/channel/hls/') && url.includes('usher.ttvnw.net') && !url.includes('picture-by-picture')) {
@@ -220,11 +231,15 @@ twitch-adblock.js application/javascript
                     try { onMasterPlaylist(url, text); } catch (e) { log('master parse failed', e); }
                     return new Response(text, { status: 200, headers: res.headers });
                 }
-                if (mediaUrls.has(url.trimEnd())) {
+                const ref = mediaUrls.get(url) || mediaPaths.get(url.split('?')[0]);
+                if (ref) {
                     const res = await realFetch(input, init);
                     if (res.status !== 200) { return res; }
                     let text = await res.text();
-                    try { text = await onMediaPlaylist(url.trimEnd(), text); } catch (e) { log('playlist processing failed', e); }
+                    try { text = await onMediaPlaylist(ref, url, text); } catch (e) {
+                        log('playlist processing failed', e);
+                        if (hasAds(text)) { text = stripAds(text, url); }
+                    }
                     return new Response(text, { status: 200, headers: res.headers });
                 }
             }
