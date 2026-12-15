@@ -34,10 +34,14 @@ What makes it different from the usual scripts:
   runs out, and real video comes back.
 - **One backup is pre-warmed** a few seconds after a stream opens, so its preroll is already
   over by the time a midroll hits.
+- **Unclassified prefetch hints are withheld.** Twitch can advertise the first two ad
+  segments before it labels them as ads. Waiting for the labels can add a few seconds of
+  live latency, but prevents the player from downloading those segments early.
 - **Seamless switching.** Segment numbers are re-aligned (by timestamp) when switching
   between the main and backup sessions, so the player doesn't stall going back to the main
   stream. A small watchdog pause/plays (or as a last resort reloads) the player if it ever gets stuck.
-- **Lightweight.** One ~20 KB file, about 1–3 extra token requests per ad break (vaft makes hundreds).
+- **Bounded retries.** Concurrent playlist polls share backup setup. If all backups fail,
+  the script strips the ads locally and backs off before retrying.
 
 If *every* session Twitch gives you has an ad at the same moment (rare, worst case), the
 video waits (frozen, no ad) until a backup's preroll finishes, typically 15–30 s, then
@@ -47,7 +51,8 @@ continues.
 
 ```
 npm install        # installs Playwright + Chromium/Firefox
-npm test           # runs the e2e suite against live Twitch
+node --test test/worker.test.mjs  # offline worker regression tests
+npm test           # runs the worker tests and live Twitch suite
 npm run test:vaft  # same suite against TwitchAdSolutions vaft, for comparison
 ```
 
@@ -55,8 +60,11 @@ npm run test:vaft  # same suite against TwitchAdSolutions vaft, for comparison
 truncate a user resource, for example) and produces the code uBO injects.
 `test/e2e.mjs` loads a real live channel in headless Chromium/Firefox with the scriptlet injected
 the way uBO does it. It injects fake ad breaks into the HLS playlists at the network layer,
-and/or forces real Twitch prerolls (`--main-type=embed`). It then checks that no ad segment is
-ever downloaded by the player and measures how long the video is frozen.
+and/or requests real Twitch prerolls (`--main-type=embed`). It checks for ad downloads and
+measures how long the video is frozen. A run fails if playback never starts, stops advancing
+for the final five samples, stalls for more than 35 samples (about 35 seconds), leaks an ad,
+or misses the requested simulation or channel switch. Real-preroll runs report `SKIP` when
+Twitch serves no real ad. Logs are under `test/results/`.
 
 | scenario | what it simulates |
 |---|---|
@@ -69,6 +77,8 @@ ever downloaded by the player and measures how long the video is frozen.
 | `ff-*` | the same in Firefox |
 
 Options: `--browser=firefox`, `--channel=name`, `--seconds=N`, `--headed`, `--script=path|none`.
+As a negative control, `node test/e2e.mjs --script=none --scenario=preroll --seconds=10`
+should report leaked segments and exit nonzero.
 `test/probe.mjs` reports which token types currently get ads.
 
 Credit: approach builds on [TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) (MIT).

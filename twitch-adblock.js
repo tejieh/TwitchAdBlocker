@@ -19,6 +19,8 @@ twitch-adblock.js application/javascript
         const BACKUP_TYPES = [['popout', 'web'], ['site', 'web'], ['autoplay', 'android']];
         const WARM_DELAY = 8000;      // pre-create one backup this long after a stream opens, so its preroll is over before any midroll
         const FRESH_MS = 40000;       // while nothing is playable, add another fresh session at most this often
+        const RETRY_MS = 5000;        // back off if every backup failed
+        const TIMEOUT_MS = 4000;      // don't let an unresponsive backup block playlist polling indefinitely
         const MAX_BACKUPS = 4;
         const BLANK_MP4 = 'data:video/mp4;base64,AAAAKGZ0eXBtcDQyAAAAAWlzb21tcDQyZGFzaGF2YzFpc282aGxzZgAABEltb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAYagAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAABqHRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAURtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAADvbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAACzc3RibAAAAGdzdHNkAAAAAAAAAAEAAABXbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAAzZXNkcwAAAAADgICAIgABAASAgIAUQBUAAAAAAAAAAAAAAAWAgIACEZAGgICAAQIAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAAeV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAoAAAAFoAAAAAAGBbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAA9CQAAAAABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABLG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAOxzdGJsAAAAoHN0c2QAAAAAAAAAAQAAAJBhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAoABaABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAOmF2Y0MBTUAe/+EAI2dNQB6WUoFAX/LgLUBAQFAAAD6AAA6mDgAAHoQAA9CW7y4KAQAEaOuPIAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAC4AAAAAAoAAAAAAACB0cmV4AAAAAAAAAAIAAAABAACCNQAAAAACQAAA';
         const realFetch = self.fetch;
@@ -58,8 +60,9 @@ twitch-adblock.js application/javascript
         }
         async function createBackup(stream, [playerType, platform]) {
             const deviceId = randomId();
+            const signal = AbortSignal.timeout(TIMEOUT_MS);
             const res = await realFetch('https://gql.twitch.tv/gql', {
-                method: 'POST',
+                method: 'POST', signal,
                 headers: { 'Client-ID': CLIENT_ID, 'X-Device-Id': deviceId },
                 body: JSON.stringify({
                     operationName: 'PlaybackAccessToken',
@@ -74,64 +77,77 @@ twitch-adblock.js application/javascript
             url.searchParams.set('token', token.value);
             url.searchParams.set('p', String(Math.random() * 1e7 | 0));
             url.searchParams.delete('parent_domains');
-            const master = await realFetch(url.href);
+            const master = await realFetch(url.href, { signal });
             if (master.status !== 200) { throw new Error('usher ' + master.status); }
             const variants = parseVariants(await master.text(), master.url || url.href);
             if (!variants.length) { throw new Error('no variants'); }
             let expires = Infinity;
-            try { expires = JSON.parse(token.value).expires * 1000 - 60000; } catch (e) {}
+            try { expires = (JSON.parse(token.value).expires ?? Infinity) * 1000 - 60000; } catch (e) {}
             return { playerType, variants, created: Date.now(), expires, dead: false };
         }
         // Backup sessions are kept rather than thrown away when they show an ad, so a backup's own
         // preroll can run out. While none is ad-free, a fresh one is added at most every FRESH_MS.
         const typeRank = (b) => BACKUP_TYPES.findIndex(([t]) => t === b.playerType);
-        async function addBackups(stream, types) {
+        function addBackups(stream, types) {
+            if (stream.creating) { return stream.creating; }
             stream.lastCreate = Date.now();
-            const made = await Promise.allSettled(types.map((t) => createBackup(stream, t)));
-            for (const r of made) { if (r.status === 'fulfilled') { stream.backups.push(r.value); } }
-            stream.backups.sort((a, b) => typeRank(a) - typeRank(b) || a.created - b.created);
-            while (stream.backups.length > MAX_BACKUPS) {
-                stream.backups.splice(stream.backups.findIndex((b) => b !== stream.active), 1);
-            }
+            stream.creating = Promise.allSettled(types.map((t) => createBackup(stream, t))).then((made) => {
+                for (const r of made) { if (r.status === 'fulfilled') { stream.backups.push(r.value); } }
+                stream.backups.sort((a, b) => typeRank(a) - typeRank(b) || a.created - b.created);
+                while (stream.backups.length > MAX_BACKUPS) {
+                    stream.backups.splice(stream.backups.findIndex((b) => b !== stream.active), 1);
+                }
+            }).finally(() => { stream.creating = null; });
+            return stream.creating;
         }
         async function warmUp(stream) {
             if (stream.backups.length || stream.inAd) { return; }
             await addBackups(stream, [BACKUP_TYPES[0]]);
             const b = stream.backups[0];
-            if (b) { realFetch(b.variants[0].url).catch(() => {}); } // starts the session server-side
+            if (b) { realFetch(b.variants[0].url, { signal: AbortSignal.timeout(TIMEOUT_MS) }).catch(() => {}); }
         }
         // Returns { text, score, playerType } from the best backup, or null.
         async function getBackupPlaylist(stream, target) {
             const now = Date.now();
             stream.backups = stream.backups.filter((b) => !b.dead && now < b.expires);
-            if (!stream.backups.length) { await addBackups(stream, BACKUP_TYPES); stream.lastCreate = Date.now() + 1; }
+            if (!stream.backups.length) {
+                if (!stream.creating && now - stream.lastCreate < RETRY_MS) { return null; }
+                await addBackups(stream, BACKUP_TYPES);
+                if (!stream.backups.length) { return null; }
+            }
             // Stick with the backup we are already playing so the player isn't bounced between sessions.
             const order = stream.backups.slice().sort((a, b) => (b === stream.active) - (a === stream.active));
+            const signal = AbortSignal.timeout(TIMEOUT_MS);
             let partial = null;
             for (const b of order) {
                 try {
                     const url = pickVariant(b.variants, target).url;
-                    const res = await realFetch(url);
+                    const res = await realFetch(url, { signal });
                     if (res.status !== 200) { b.dead = true; continue; }
-                    const text = (await res.text()).replace(/^[^#\s].*$/gm, (uri) => new URL(uri, res.url || url).href);
+                    const raw = await res.text();
+                    if (!raw.startsWith('#EXTM3U') || !/^#EXTINF:/m.test(raw) || !/^[^#\s]/m.test(raw)) { b.dead = true; continue; }
+                    // The player resolves both segment lines and URI attributes against the main playlist.
+                    const base = res.url || url;
+                    const text = raw.replace(/^[^#\s].*$/gm, (uri) => new URL(uri, base).href)
+                        .replace(/([:,]URI=")([^"]+)"/g, (_, prefix, uri) => prefix + new URL(uri, base).href + '"');
                     const score = playability(text);
                     if (score === 2) { stream.active = b; return { text, score, playerType: b.playerType, b }; }
                     if (!partial || score > partial.score) { partial = { text, score, playerType: b.playerType, b }; }
-                } catch (e) { b.dead = true; }
+                } catch (e) {
+                    b.dead = true;
+                    if (signal.aborted) { break; }
+                }
             }
             // No ad-free backup: start one fresh session (its own preroll runs out while we wait), unless one
             // started during this ad break is still working through its preroll.
-            const newest = Math.max(0, ...stream.backups.map((b) => b.created));
-            if (newest < stream.adStart || Date.now() - stream.lastCreate > FRESH_MS) {
-                stream.lastCreate = Date.now();
+            if (!partial?.score && (stream.lastCreate < stream.adStart || Date.now() - stream.lastCreate > FRESH_MS)) {
                 const missing = BACKUP_TYPES.filter(([t]) => !stream.backups.some((b) => b.playerType === t));
                 addBackups(stream, [missing[0] || BACKUP_TYPES[0]]); // in background, used from the next poll
             }
             if (partial) { stream.active = partial.b; }
             return partial;
         }
-        // Replace ad segments with a blank segment (keeps segment numbering intact), and drop ad
-        // prefetch hints and ad metadata so Twitch's page doesn't start its ad UI / tracking.
+        // Replace ad segments with a blank segment (keeps segment numbering intact) and drop ad metadata.
         function stripAds(text, base) {
             const lines = text.replace(/\r/g, '').split('\n');
             const now = Date.now();
@@ -143,7 +159,7 @@ twitch-adblock.js application/javascript
                     blanked.set(new URL(line, base).href, now);
                     ad = false;
                 }
-                if (/^#EXT-X-(?:TWITCH-PREFETCH|PRELOAD-HINT|PART):/.test(line)) { lines[i] = ''; }
+                if (line.startsWith('#EXT-X-PART:')) { lines[i] = ''; }
                 if (line.startsWith('#EXT-X-DATERANGE') && /stitched|twitch-ad|twitch-trigger/i.test(line)) { lines[i] = ''; }
             }
             for (const [u, t] of blanked) { if (now - t > 120000) { blanked.delete(u); } }
@@ -158,6 +174,7 @@ twitch-adblock.js application/javascript
             const extinf = lines.filter((l) => l.startsWith('#EXTINF:'));
             if (seqLine < 0 || !extinf.length) { return text; }
             const seq = parseInt(lines[seqLine].slice(22), 10);
+            if (!Number.isSafeInteger(seq)) { return text; }
             const newest = seq + extinf.length - 1;
             const pdt = Date.parse((lines.filter((l) => l.startsWith('#EXT-X-PROGRAM-DATE-TIME:')).pop() || '').slice(25));
             const last = stream.lastServed;
@@ -173,14 +190,16 @@ twitch-adblock.js application/javascript
         }
         async function onMediaPlaylist(ref, url, text) {
             const stream = ref.stream;
-            if (!hasAds(text)) {
+            const channel = stream.channel;
+            const mainScore = playability(text);
+            if (mainScore === 2) {
                 if (stream.inAd) {
                     stream.inAd = false;
                     stream.active = null;
                     stream.state = 'none';
                     log('ad finished, back to main stream');
-                    postMessage({ key: 'tab:state', state: 'none' });
-                    postMessage({ key: 'tab:watch' });
+                    postMessage({ key: 'tab:state', channel, state: 'none' });
+                    postMessage({ key: 'tab:watch', channel });
                 }
                 return renumber(stream, stream.main, text);
             }
@@ -189,23 +208,23 @@ twitch-adblock.js application/javascript
                 stream.adStart = Date.now();
                 log('ad detected on', stream.channel);
             }
-            const backup = await getBackupPlaylist(stream, ref.variant);
-            let state = 'stripping';
-            if (backup) {
-                text = backup.text;
-                state = ['stripping', 'partial', 'swapped'][backup.score];
-            }
+            let backup = await getBackupPlaylist(stream, ref.variant);
+            // The main feed can resume before the backup's preroll clears.
+            if (backup && backup.score < mainScore) { backup = null; }
+            if (backup) { text = backup.text; }
+            const state = ['stripping', 'partial', 'swapped'][backup ? backup.score : mainScore];
             if (state !== stream.state) {
                 log('ad break:', state, backup ? '(' + backup.playerType + ')' : '');
-                if (state !== 'stripping') { postMessage({ key: 'tab:watch' }); }
+                if (state !== 'stripping') { postMessage({ key: 'tab:watch', channel }); }
             }
             stream.state = state;
-            postMessage({ key: 'tab:state', state });
+            postMessage({ key: 'tab:state', channel, state });
             return renumber(stream, backup ? backup.b : stream.main, state === 'swapped' ? text : stripAds(text, url));
         }
         function onMasterPlaylist(url, text) {
             const channel = new URL(url).pathname.match(/([^/]+)\.m3u8$/)?.[1]?.toLowerCase();
             if (!channel) { return; }
+            postMessage({ key: 'tab:channel', channel });
             let stream = streams.get(channel);
             if (!stream) {
                 stream = { channel, backups: [], lastCreate: 0, inAd: false, active: null, state: 'none', main: {} };
@@ -240,6 +259,9 @@ twitch-adblock.js application/javascript
                         log('playlist processing failed', e);
                         if (hasAds(text)) { text = stripAds(text, url); }
                     }
+                    // Twitch advertises the next two segments before EXTINF identifies them as live or ads.
+                    // Even an otherwise clean playlist can point straight into the next break.
+                    text = text.replace(/^#EXT-X-(?:TWITCH-PREFETCH|PRELOAD-HINT):.*$/gm, '');
                     return new Response(text, { status: 200, headers: res.headers });
                 }
             }
@@ -248,6 +270,7 @@ twitch-adblock.js application/javascript
     }
     // ---------------------------------------------------------------- page side
     const OriginalWorker = window.Worker;
+    let currentChannel = null;
     window.Worker = class extends OriginalWorker {
         constructor(scriptUrl, options) {
             let isTwitch = false;
@@ -263,8 +286,17 @@ twitch-adblock.js application/javascript
             const src = '(' + workerMain.toString() + ')();\n' + (twitchSrc || 'importScripts(' + JSON.stringify(String(scriptUrl)) + ');');
             super(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })), options);
             this.addEventListener('message', (e) => {
-                if (e.data && e.data.key === 'tab:state') { showState(e.data.state); }
-                if (e.data && e.data.key === 'tab:watch') { watchPlayback(); }
+                const data = e.data;
+                if (!data?.channel) { return; }
+                // Twitch reuses the player on navigation. The old channel may never send an ad-finished event.
+                if (data.key === 'tab:channel' && data.channel !== currentChannel) {
+                    currentChannel = data.channel;
+                    clearInterval(watchTimer);
+                    if (currentState !== 'none') { showState('none'); }
+                }
+                if (data.channel !== currentChannel) { return; }
+                if (data.key === 'tab:state') { showState(data.state); }
+                if (data.key === 'tab:watch') { watchPlayback(); }
             });
         }
     };
