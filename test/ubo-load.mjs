@@ -6,7 +6,14 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const validMimes = new Set(['application/javascript', 'text/javascript', 'text/plain', 'text/html', 'text/css', 'image/gif', 'image/png', 'video/mp4', 'audio/mp3', 'application/json']);
+// uBO 1.77.4 derives the accepted legacy header types from extToMimeMap.
+// In particular, application/javascript is NOT a recognized resource type.
+const mimeByExtension = new Map([
+  ['css', 'text/css'], ['fn', 'fn/javascript'], ['gif', 'image/gif'], ['html', 'text/html'],
+  ['js', 'text/javascript'], ['json', 'application/json'], ['mp3', 'audio/mp3'],
+  ['mp4', 'video/mp4'], ['png', 'image/png'], ['txt', 'text/plain'], ['xml', 'text/xml'],
+]);
+const validMimes = new Set(mimeByExtension.values());
 
 // redirect-engine.js: removeTopCommentBlock + resourcesFromString
 function resourcesFromString(text) {
@@ -19,7 +26,11 @@ function resourcesFromString(text) {
     if (line.startsWith('// ')) continue;
     if (fields === undefined) {
       if (line === '') continue;
-      if (line.startsWith('/// ')) { fields = [line.slice(4).trim(), 'application/javascript']; continue; }
+      if (line.startsWith('/// ')) {
+        const name = line.slice(4).trim();
+        fields = [name, mimeByExtension.get(name.split('.').pop())];
+        continue;
+      }
       const head = line.trim().split(/\s+/);
       if (head.length !== 2 || head[0] === 'none') continue;
       if (!validMimes.has(head[1].split(';')[0])) continue;

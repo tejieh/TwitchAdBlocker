@@ -15,7 +15,12 @@ A single-file uBlock Origin scriptlet that blocks Twitch video ads (prerolls and
    twitch.tv##+js(twitch-adblock)
    ```
 3. Make sure `www.twitch.tv` is **not** in **Trusted sites** (uBO doesn't run on trusted sites).
-4. **Filter lists** → **Purge all caches** → **Update now**, then reload Twitch.
+4. Click **Apply changes** in **My filters**, then open Twitch in a new tab.
+
+To verify installation, open the console on `www.twitch.tv` and enter `window.__twitchAdblockLoaded`.
+It should return `true` even when no ad is playing. If it returns `undefined` after updating,
+change the URL in `userResourcesLocation` by appending `?v=2` (or changing the existing `v`
+value), apply the setting, and reapply **My filters** by editing a comment. Then reopen Twitch.
 
 While an ad is being blocked you'll see a small "Ad blocked" label in the corner of the player.
 
@@ -52,12 +57,15 @@ continues.
 ```
 npm install        # installs Playwright + Chromium/Firefox
 node --test test/worker.test.mjs  # offline worker regression tests
-npm test           # runs the worker tests and live Twitch suite
+npm run test:ubo   # test injection with the official Firefox extension
+npm test           # runs worker tests, extension check, and live Twitch suite
 npm run test:vaft  # same suite against TwitchAdSolutions vaft, for comparison
 ```
 
-`test/ubo-load.mjs` parses the file exactly like uBO 1.77 does (a blank line would silently
-truncate a user resource, for example) and produces the code uBO injects.
+`test/ubo-firefox.mjs` downloads the pinned, checksum-verified uBO 1.77.4 extension from Mozilla
+and uses a temporary Firefox profile to verify that uBO loads the local scriptlet and injects
+it on a test page. `test/ubo-load.mjs` models uBO's resource parser and scriptlet wrapper for
+the worker tests and live playback suite.
 `test/e2e.mjs` loads a real live channel in headless Chromium/Firefox with the scriptlet injected
 the way uBO does it. It injects fake ad breaks into the HLS playlists at the network layer,
 and/or requests real Twitch prerolls (`--main-type=embed`). It checks for ad downloads and
@@ -83,5 +91,6 @@ should report leaked segments and exit nonzero.
 
 Credit: approach builds on [TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) (MIT).
 
-> Note for editing `twitch-adblock.js`: uBO user resources can't contain blank lines, and uBO
-> strips anything that looks like a `/* */` comment. `npm test` checks this first.
+> Keep the `/// twitch-adblock.js` header. uBO infers the script type from `.js` and does not
+> recognize the old `application/javascript` resource header in 1.77.4. Blank lines terminate
+> the resource, and uBO strips anything that looks like a `/* */` comment.

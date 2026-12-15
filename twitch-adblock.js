@@ -1,4 +1,4 @@
-twitch-adblock.js application/javascript
+/// twitch-adblock.js
 // Twitch ad blocker scriptlet for uBlock Origin.
 // Swaps ad-stitched HLS playlists for an ad-free backup session of the same stream.
 // Backup sessions are kept alive across polls so their own preroll finishes, instead of being

@@ -3,7 +3,8 @@
   "version": "1.0.0",
   "description": "Lightweight uBlock Origin scriptlet that blocks Twitch video ads",
   "scripts": {
-    "test": "node --test test/worker.test.mjs && sh test/run-all.sh",
+    "test": "node --test test/worker.test.mjs && npm run test:ubo && sh test/run-all.sh",
+    "test:ubo": "node test/ubo-firefox.mjs",
     "test:vaft": "curl -sSLo test/vaft-upstream.js https://raw.githubusercontent.com/pixeltris/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js && sh test/run-all.sh test/vaft-upstream.js",
     "postinstall": "playwright install chromium firefox"
   },
