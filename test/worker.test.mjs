@@ -26,7 +26,7 @@ const live = (seq, seconds) => `#EXTM3U
 show.ts
 #EXT-X-TWITCH-PREFETCH:unknown.ts`;
 
-async function worker({ main = () => playlist, backup, onAttempt, now = Date.now, states = [], player } = {}) {
+async function worker({ masterFor = variants, low, main = () => playlist, backup, onAttempt, now = Date.now, states = [], player } = {}) {
   let onMessage;
   const page = {
     location: new URL('https://www.twitch.tv/example'),
@@ -41,7 +41,7 @@ async function worker({ main = () => playlist, backup, onAttempt, now = Date.now
   const source = await new page.window.Worker('https://www.twitch.tv/player.js').source;
   const self = { fetch: async input => {
     const url = input.url ?? String(input);
-    if (url === master) return new Response(variants(media));
+    if (url === master) return new Response(masterFor(media));
     if (url === nextMaster) return new Response(variants('https://video.example/another/index.m3u8'));
     if (url.startsWith(media)) return new Response(main());
     if (url === 'https://gql.twitch.tv/gql') {
@@ -49,8 +49,9 @@ async function worker({ main = () => playlist, backup, onAttempt, now = Date.now
       if (!backup) return Response.json({});
       return Response.json({ data: { streamPlaybackAccessToken: { signature: 'test', value: '{"expires":4102444800}' } } });
     }
-    if (url.startsWith(master + '?')) return new Response(variants(backupMedia));
+    if (url.startsWith(master + '?')) return new Response(masterFor(backupMedia));
     if (url === backupMedia) return new Response(await backup());
+    if (low && url.endsWith('/low.m3u8')) return new Response(low(url));
     if (url.startsWith('data:')) return fetch(url);
     return new Response('network: ' + url);
   } };
@@ -170,4 +171,47 @@ test('switching channels clears the banner and ignores late messages from the ol
   assert.equal(player.label.style.display, 'none');
   await request(media);
   assert.equal(player.label.style.display, 'none');
+});
+
+const ladder = url => `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2"
+${url}
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS="avc1.64001F,mp4a.40.2"
+medium.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.42001E,mp4a.40.2"
+${new URL('low.m3u8', url)}
+#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"
+audio.m3u8`;
+
+test('plays 360p from a backup during ads and restores the main feed', async () => {
+  const states = [];
+  let main = playlist;
+  const player = { appendChild(label) { this.label = label; }, contains(label) { return this.label === label; } };
+  const request = await worker({
+    masterFor: ladder, main: () => main, backup: () => playlist, states, player,
+    low: url => url.includes('backup.example') ? live(900, 12) : playlist,
+  });
+  await request(master);
+  const low = await (await request(media)).text();
+  assert.match(low, /https:\/\/backup.example\/variant\/show.ts/);
+  assert.equal(player.label.textContent, 'Ad blocked · 360p');
+  main = live(14, 14);
+  const restored = await (await request(media)).text();
+  assert.match(restored, /#EXT-X-MEDIA-SEQUENCE:100901/);
+  assert.doesNotMatch(restored, /backup.example/);
+  assert.deepEqual(states, ['swapped', 'none']);
+});
+
+test('tries lower main quality without backup tokens and keeps blocking ads there', async () => {
+  const states = [];
+  let low = playlist;
+  const request = await worker({ masterFor: ladder, states, low: () => low });
+  await request(master);
+  await request(media);
+  low = playlist + '\n#EXTINF:2,live\nreturned.ts';
+  const text = await (await request(media)).text();
+  assert.match(text, /https:\/\/video.example\/live\/returned.ts/);
+  assert.doesNotMatch(text, /stitched-ad|PREFETCH/);
+  assert.equal((await request(new URL('ad.ts', media))).headers.get('content-type'), 'video/mp4');
+  assert.deepEqual(states, ['stripping', 'partial']);
 });

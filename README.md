@@ -48,9 +48,10 @@ What makes it different from the usual scripts:
 - **Bounded retries.** Concurrent playlist polls share backup setup. If all backups fail,
   the script strips the ads locally and backs off before retrying.
 
-If *every* session Twitch gives you has an ad at the same moment (rare, worst case), the
-video waits (frozen, no ad) until a backup's preroll finishes, typically 15–30 s, then
-continues.
+If the usual feeds all end in ads, the script checks one lower video quality per session,
+preferring 360p. The label shows the fallback resolution, for example “Ad blocked · 360p”.
+Playback returns to the selected quality when the main feed clears. If none of the feeds
+checked has live video, the player still waits until one becomes available.
 
 ## Testing
 

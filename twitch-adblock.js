@@ -46,7 +46,7 @@
                 if (!lines[i].startsWith('#EXT-X-STREAM-INF') || !lines[i + 1] || lines[i + 1].startsWith('#')) { continue; }
                 const attr = (k) => (lines[i].match(new RegExp('[:,]' + k + '=("[^"]*"|[^,]*)')) || [])[1]?.replace(/"/g, '');
                 const [w, h] = (attr('RESOLUTION') || '0x0').split('x').map(Number);
-                out.push({ url: new URL(lines[i + 1], base).href, pixels: w * h, fps: Number(attr('FRAME-RATE')) || 0, codec: (attr('CODECS') || '').slice(0, 3) });
+                out.push({ url: new URL(lines[i + 1], base).href, height: h, pixels: w * h, fps: Number(attr('FRAME-RATE')) || 0, codec: (attr('CODECS') || '').slice(0, 3) });
             }
             return out;
         }
@@ -106,6 +106,41 @@
             const b = stream.backups[0];
             if (b) { realFetch(b.variants[0].url, { signal: AbortSignal.timeout(TIMEOUT_MS) }).catch(() => {}); }
         }
+        async function readVariant(url, signal) {
+            const res = await realFetch(url, { signal });
+            if (res.status !== 200) { return null; }
+            const raw = await res.text();
+            if (!raw.startsWith('#EXTM3U') || !/^#EXTINF:/m.test(raw) || !/^[^#\s]/m.test(raw)) { return null; }
+            // The player resolves both segment lines and URI attributes against the main playlist.
+            const base = res.url || url;
+            const text = raw.replace(/^[^#\s].*$/gm, (uri) => new URL(uri, base).href)
+                .replace(/([:,]URI=")([^"]+)"/g, (_, prefix, uri) => prefix + new URL(uri, base).href + '"');
+            const score = playability(text);
+            return { text, score };
+        }
+        // Probe one lower video rendition per session only when normal playback would freeze.
+        async function lowerQuality(stream, target) {
+            if (!target.height) { return null; }
+            const signal = AbortSignal.timeout(TIMEOUT_MS);
+            const candidates = [stream.main, ...stream.backups].map((session) => {
+                const normal = session === stream.main ? target : pickVariant(session.variants, target);
+                const lower = session.variants.filter((v) => v.height > 0 && v.height < target.height &&
+                    v.url !== normal.url && (!target.codec || !v.codec || v.codec === target.codec));
+                return pickVariant(lower, { ...target, pixels: 640 * 360 });
+            }).filter(Boolean);
+            const probe = async (variant) => {
+                const result = await readVariant(variant.url, signal);
+                if (!result?.score) { throw new Error('no live video'); }
+                return { ...result, b: variant, height: variant.height, playerType: variant.height + 'p' };
+            };
+            // Stay on the same rendition across polls to avoid unnecessary session switches.
+            const previous = stream.lastServed?.source;
+            if (candidates.includes(previous)) {
+                const current = await probe(previous).catch(() => null);
+                if (current) { return current; }
+            }
+            return Promise.any(candidates.filter((v) => v !== previous).map(probe)).catch(() => null);
+        }
         // Returns { text, score, playerType } from the best backup, or null.
         async function getBackupPlaylist(stream, target) {
             const now = Date.now();
@@ -122,15 +157,9 @@
             for (const b of order) {
                 try {
                     const url = pickVariant(b.variants, target).url;
-                    const res = await realFetch(url, { signal });
-                    if (res.status !== 200) { b.dead = true; continue; }
-                    const raw = await res.text();
-                    if (!raw.startsWith('#EXTM3U') || !/^#EXTINF:/m.test(raw) || !/^[^#\s]/m.test(raw)) { b.dead = true; continue; }
-                    // The player resolves both segment lines and URI attributes against the main playlist.
-                    const base = res.url || url;
-                    const text = raw.replace(/^[^#\s].*$/gm, (uri) => new URL(uri, base).href)
-                        .replace(/([:,]URI=")([^"]+)"/g, (_, prefix, uri) => prefix + new URL(uri, base).href + '"');
-                    const score = playability(text);
+                    const result = await readVariant(url, signal);
+                    if (!result) { b.dead = true; continue; }
+                    const { text, score } = result;
                     if (score === 2) { stream.active = b; return { text, score, playerType: b.playerType, b }; }
                     if (!partial || score > partial.score) { partial = { text, score, playerType: b.playerType, b }; }
                 } catch (e) {
@@ -211,6 +240,9 @@
             let backup = await getBackupPlaylist(stream, ref.variant);
             // The main feed can resume before the backup's preroll clears.
             if (backup && backup.score < mainScore) { backup = null; }
+            if (!mainScore && !backup?.score) {
+                backup = await lowerQuality(stream, ref.variant) || backup;
+            }
             if (backup) { text = backup.text; }
             const state = ['stripping', 'partial', 'swapped'][backup ? backup.score : mainScore];
             if (state !== stream.state) {
@@ -218,7 +250,7 @@
                 if (state !== 'stripping') { postMessage({ key: 'tab:watch', channel }); }
             }
             stream.state = state;
-            postMessage({ key: 'tab:state', channel, state });
+            postMessage({ key: 'tab:state', channel, state, height: backup?.height });
             return renumber(stream, backup ? backup.b : stream.main, state === 'swapped' ? text : stripAds(text, url));
         }
         function onMasterPlaylist(url, text) {
@@ -232,7 +264,8 @@
                 setTimeout(() => warmUp(stream).catch(() => {}), WARM_DELAY);
             }
             stream.usherUrl = url;
-            for (const variant of parseVariants(text, url)) {
+            stream.main.variants = parseVariants(text, url);
+            for (const variant of stream.main.variants) {
                 const ref = { stream, variant };
                 mediaUrls.set(variant.url, ref);
                 mediaPaths.set(variant.url.split('?')[0], ref);
@@ -295,7 +328,7 @@
                     if (currentState !== 'none') { showState('none'); }
                 }
                 if (data.channel !== currentChannel) { return; }
-                if (data.key === 'tab:state') { showState(data.state); }
+                if (data.key === 'tab:state') { showState(data.state, data.height); }
                 if (data.key === 'tab:watch') { watchPlayback(); }
             });
         }
@@ -350,7 +383,7 @@
     }
     // Small label on the player while an ad is being replaced.
     let label = null;
-    function showState(state) {
+    function showState(state, height) {
         currentState = state;
         const player = document.querySelector('.video-player') || document.querySelector('[data-a-target="video-player"]');
         if (!player) { return; }
@@ -361,7 +394,7 @@
             player.appendChild(label);
         }
         const text = { swapped: 'Ad blocked', partial: 'Ad blocked', stripping: 'Ad blocked – waiting for ad-free stream…' }[state];
-        label.textContent = text || '';
+        label.textContent = height ? text + ' · ' + height + 'p' : text || '';
         label.style.display = text ? 'block' : 'none';
     }
 })();
